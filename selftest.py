@@ -99,11 +99,68 @@ def main():
         {"左": "a", "右": "c", "左胜": 1}]})
     check("Chinese key import", s == 200 and j.get("imported") == 1, f"status={s} {str(j)[:160]}")
 
+    calibration_checks()
+
     print()
     if FAILS:
         print(f"SELFTEST FAILED: {len(FAILS)} check(s): {FAILS}")
         sys.exit(1)
     print("SELFTEST ALL PASS")
+
+
+def calibration_checks():
+    """Headline machine-calibration scenario on models a,b."""
+    call("POST", "/api/reset", {})
+    call("POST", "/api/models", {"names": ["a", "b"], "lambda": 1})
+    s, j = call("POST", "/api/pair-logins", {"batch": "m1", "pairs": [
+        {"u": "a", "v": "b", "score": 2, "weight": 1},
+        {"u": "b", "v": "a", "score": -5, "weight": 3}]})
+    check("pair-login m1", s == 200 and j.get("pairs") == 1, str(j)[:160])
+
+    s, j = call("POST", "/api/pair-logins",
+                {"batch": "m2", "pairs": [{"u": "a", "v": "b", "score": 1e20}]})
+    check("pair-login m2 (1e20)", s == 200, str(j)[:120])
+    s, j = call("DELETE", "/api/pair-logins/m2")
+    check("withdraw pair batch m2", s == 200, str(j)[:120])
+    s, j = call("POST", "/api/pair-logins",
+                {"batch": "m2", "pairs": [{"u": "a", "v": "b", "score": 3}]})
+    check("withdrawn pair batch cannot revive (409)", s == 409, f"status={s}")
+    s, j = call("POST", "/api/pair-logins",
+                {"batch": "m1", "pairs": [{"u": "a", "v": "b", "score": 9}]})
+    check("duplicate pair batch rejected (409)", s == 409, f"status={s}")
+
+    ys = [0, 1, 1]
+    zs = [1.0, 2.0, 6.0]
+    for i in range(3):
+        s, t = call("POST", "/api/blind/orders", {"pair": ["a", "b"]})
+        a_label = t["left_label"] if t["left_model"] == "a" else t["right_label"]
+        b_label = t["right_label"] if t["left_model"] == "a" else t["left_label"]
+        win = a_label if ys[i] == 1 else b_label
+        ab = zs[i] if t["label_map"]["A"] == "a" else -zs[i]
+        call("POST", f"/api/blind/orders/{t['ticket_id']}/reveal",
+             {"winner": win, "round": "rc", "score_diff": ab})
+
+    s, j = call("GET", "/api/calibration?u=a&v=b")
+    cal = j.get("calibrated_win_rate")
+    se = j.get("se")
+    check("calibration (a,b) = 0.845238 (<=1e-5)",
+          s == 200 and cal is not None and abs(cal - 0.845238) <= 1e-5,
+          f"got {cal} err={abs((cal or 0) - 0.845238):.2e}")
+    check("calibration se = 0.251976 (<=1e-5)",
+          se is not None and abs(se - 0.251976) <= 1e-5,
+          f"got {se} err={abs((se or 0) - 0.251976):.2e}")
+    s, j = call("GET", "/api/calibration?u=b&v=a")
+    cal_ba = j.get("calibrated_win_rate")
+    check("calibration complement (b,a) = 0.154762",
+          cal_ba is not None and abs(cal_ba - 0.154762) <= 1e-5, f"got {cal_ba}")
+
+    s, j = call("GET", "/api/calibration?u=a&v=nope")
+    check("calibration unknown model 404", s == 404, f"status={s}")
+
+    call("POST", "/api/reset", {})
+    call("POST", "/api/models", {"names": ["a", "b"], "lambda": 1})
+    s, j = call("GET", "/api/calibration?u=a&v=b")
+    check("calibration empty pool 409", s == 409, f"status={s}")
 
 
 if __name__ == "__main__":

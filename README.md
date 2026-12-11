@@ -61,6 +61,40 @@ python3 selftest.py              # 或 BASE_URL=http://host:8000 python3 selftes
 | POST | `/api/blind/orders/{id}/void` | 作废：`{"reason":"..."}` |
 | POST | `/api/blind/seat` | 仅试算种子席位：`{"seed":s,"pair":["a","c"]}` |
 | POST | `/api/reset` | 清空全部状态（测试隔离用） |
+| POST | `/api/pair-logins` | 按批登记异名对：`{"batch":"m1","pairs":[{"u":"a","v":"b","score":2,"weight":1}, ...]}`；`score` 为 `u−v` 机评分、`weight` 正有限（默 1） |
+| DELETE | `/api/pair-logins/{batch}` | 撤已登记批（仅撤该批；已撤批号永不复活） |
+| GET | `/api/calibration?u=a&v=b` | 机评校准：`u` 胜 `v` 的校准胜率、标准误与斜率 |
+
+> 兼容写法：登记异名对也可走 `POST /api/import` 并带 `pair_logins` 列表；单条
+> `{"u":..,"v":..,"score":..,"weight":..}`、`{"batch":..,"pairs":[..]}`、
+> `{"batches":[..]}`、以及每行自带 `batch` 的裸列表均可。同一批号再次提交返回
+> 409（整请求原子，不改变原状态）；已撤批号再提交同样 409（不复活）。
+
+### 机评校准模型
+
+- 每条工单在派单时锁定机评分差 `A−B`（派单或揭晓时以 `score_diff` 给出），
+  揭晓按签把票配对入池；作废或撤轮即从池中剔除该票（撤轮后重导不复活已撤轮的票）。
+- 已登记异名对按批写入 `(u, v)` 的有序分数：`u` 胜 `v` 记 `y=1`，`z = score(u) − score(v)`；
+  机评权均值 `μ` 取各批加权分数的均值（撤批即零漂移移除）。
+- 由配对单做 `y` 对 `z` 的 OLS：`ȳ − α·(z̄ − μ)` 为校准胜率，`se = sqrt(SSE/(n·(n−1)))`；
+  `z` 为常值时 `α` 取 0（校准胜率回到 `ȳ`）。
+- `n < 2` 返回 409（配对池不足）；未登记模型返回 404；非法分数/权/批号返回 400 且保持原态。
+  `α`/校准值对 `z` 的整体平移与整体缩放（`±1e9`、`1e-170…1e170`）不变，反查互补
+  （`校准(u,v) + 校准(v,u) = 1`，`se` 相同）。
+
+### 校准基准场景（a,b）
+
+```bash
+curl -s -X POST localhost:8000/api/reset -d '{}' -H 'Content-Type: application/json'
+curl -s -X POST localhost:8000/api/models -d '{"names":["a","b"],"lambda":1}' -H 'Content-Type: application/json'
+curl -s -X POST localhost:8000/api/pair-logins -H 'Content-Type: application/json' -d '{
+  "batch":"m1","pairs":[{"u":"a","v":"b","score":2,"weight":1},{"u":"b","v":"a","score":-5,"weight":3}]}'
+curl -s localhost:8000/api/calibration?u=a\&v=b
+```
+
+3 张 `(a,b)` 盲单，`A−B` 依次为 1、2、6，揭晓胜负 `b、a、a`；再登记
+`m2 = {(a,b): 1e20}` 后撤批。`μ = 4.25`，回归得校准胜率 `0.845238…`、标准误
+`0.251976…`（均 ≤1e-5）；反查 `(b,a)` 为 `0.154762…`。
 
 别名路径还包括 `/estimate`、`/state`、`/posterior`、`/dispatch`、`/tickets`、
 `/orders`、`/matches`、`/register`、`/lambda` 等；请求字段兼容

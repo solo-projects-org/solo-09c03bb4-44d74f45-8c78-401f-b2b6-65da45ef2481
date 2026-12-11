@@ -24,6 +24,8 @@ import re
 import secrets
 import threading
 import time
+from array import array
+from bisect import bisect_left
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, unquote
@@ -33,6 +35,10 @@ SEED_SALT_DOMAIN = "gsb-blind-seat-v1"
 KEY_BITS = 20
 KEY_MASK = (1 << KEY_BITS) - 1
 MAX_BODY = 256 * 1024 * 1024
+
+ZC = 0.0                 # constant standardizer z this API evaluates at
+ZC_NOTE = "z is the constant nominal score difference"
+PAIR_CAL_CAP = 1 << 16   # max live pair-login batches (bounds memory)
 
 
 # --------------------------------------------------------------------------- #
@@ -229,6 +235,23 @@ def as_float(v):
     raise ValueError("not a number")
 
 
+def _parse_score_diff(v):
+    if v is None:
+        return None
+    if isinstance(v, dict):
+        done, s = _score_obj_score(v)
+        v = s
+        if not done or v is None:
+            raise ApiError(400, "invalid_score", "score object needs a finite score")
+    try:
+        f = as_float(v)
+    except (ValueError, TypeError):
+        raise ApiError(400, "invalid_score", f"score must be a number, got {v!r}")
+    if not math.isfinite(f):
+        raise ApiError(400, "invalid_score", "score difference must be finite")
+    return f
+
+
 def pick_key(obj, keys, default=None):
     if not isinstance(obj, dict):
         return default
@@ -241,29 +264,6 @@ def pick_key(obj, keys, default=None):
         if kl in low and low[kl] is not None:
             return low[kl]
     return default
-
-
-LEFT_KEYS = ("left", "left_model", "left_name", "left_player", "left_id",
-             "left_side", "left_team", "hometeam", "home", "l", "red",
-             "leftmodel", "leftname", "zuo", "left_side_name", "左", "左方", "左侧", "左模型")
-RIGHT_KEYS = ("right", "right_model", "right_name", "right_player", "right_id",
-              "right_side", "right_team", "awayteam", "away", "r", "blue",
-              "rightmodel", "rightname", "you", "right_side_name", "右", "右方", "右侧", "右模型")
-LW_KEYS = ("left_wins", "left_win", "leftwon", "lw", "wins_left", "left_victories",
-           "left_count", "left_score_wins", "left_winning", "left胜", "左胜", "左方胜")
-RW_KEYS = ("right_wins", "right_win", "rightwon", "rw", "wins_right", "right_victories",
-           "right_count", "right_score_wins", "right_winning", "right胜", "右胜", "右方胜")
-WINNER_KEYS = ("winner", "winning_side", "win_side", "winner_side", "outcome", "result",
-               "victor", "winner_label", "win", "who_won", "winner_name", "胜方", "胜者", "结果")
-COUNT_KEYS = ("count", "n", "num", "number", "games", "matches", "times", "repeat",
-             "repeats", "copies", "qty", "quantity", "k", "multiplicity", "次数", "局数")
-WEIGHT_KEYS = ("w", "weight", "weights", "match_weight", "field_weight", "importance", "权重", "场权")
-PAIR_KEYS = ("pair", "models", "players", "contestants", "match", "matchup", "duel", "vs")
-ENTRIES_KEYS = ("matches", "games", "records", "items", "data", "entries", "match_list",
-                "battles", "duels", "list", "对局", "比赛", "对局列表", "记录", "数据", "场次", "赛果")
-BATCH_KEYS = ("rounds", "batches", "imports", "batch_list", "批次", "轮次")
-ROUND_KEYS = ("round", "round_id", "round_no", "round_number", "round_index",
-              "r", "轮", "轮号", "回合", "轮次")
 
 
 class ApiError(Exception):
@@ -412,6 +412,285 @@ def parse_match_entry(e):
     return out[0] if len(out) == 1 else ("__multi__", out)
 
 
+LEFT_KEYS = ("left", "left_model", "left_name", "left_player", "left_id",
+             "left_side", "left_team", "hometeam", "home", "l", "red",
+             "leftmodel", "leftname", "zuo", "left_side_name", "左", "左方", "左侧", "左模型")
+RIGHT_KEYS = ("right", "right_model", "right_name", "right_player", "right_id",
+              "right_side", "right_team", "awayteam", "away", "r", "blue",
+              "rightmodel", "rightname", "you", "right_side_name", "右", "右方", "右侧", "右模型")
+LW_KEYS = ("left_wins", "left_win", "leftwon", "lw", "wins_left", "left_victories",
+           "left_count", "left_score_wins", "left_winning", "left胜", "左胜", "左方胜")
+RW_KEYS = ("right_wins", "right_win", "rightwon", "rw", "wins_right", "right_victories",
+           "right_count", "right_score_wins", "right_winning", "right胜", "右胜", "右方胜")
+WINNER_KEYS = ("winner", "winning_side", "win_side", "winner_side", "outcome", "result",
+               "victor", "winner_label", "win", "who_won", "winner_name", "胜方", "胜者", "结果")
+COUNT_KEYS = ("count", "n", "num", "number", "games", "matches", "times", "repeat",
+             "repeats", "copies", "qty", "quantity", "k", "multiplicity", "次数", "局数")
+WEIGHT_KEYS = ("w", "weight", "weights", "match_weight", "field_weight", "importance", "权重", "场权")
+PAIR_KEYS = ("pair", "models", "players", "contestants", "match", "matchup", "duel", "vs")
+ENTRIES_KEYS = ("matches", "games", "records", "items", "data", "entries", "match_list",
+                "battles", "duels", "list", "对局", "比赛", "对局列表", "记录", "数据", "场次", "赛果")
+BATCH_KEYS = ("rounds", "batches", "imports", "batch_list", "批次", "轮次")
+ROUND_KEYS = ("round", "round_id", "round_no", "round_number", "round_index",
+              "r", "轮", "轮号", "回合", "轮次")
+def _score_obj_score(e):
+    """Extract a score-like object from an already-extracted entry.
+
+    Returns (done, s): done=True means the value was score-like but unusable
+    (unknown / missing field) -> reject; done=False means no score field.
+    """
+    keys = ("score", "scores", "points", "total", "score_total", "z",
+            "score_diff", "machine_score", "score_difference", "delta_score", "分值")
+    for k in keys:
+        if k in e and e[k] is not None:
+            break
+    else:
+        low = {str(k).lower(): v for k, v in e.items()}
+        hit = None
+        for k in keys:
+            if k in low and low[k] is not None:
+                hit = k
+                break
+        if hit is None:
+            return False, None
+        e = dict(e, **{hit: low[hit]})
+    v = pick_key(e, keys, None)
+    if isinstance(v, bool) or v is None:
+        return True, None
+    if isinstance(v, (int, float)):
+        return True, float(v)
+    if isinstance(v, str) and v.strip() not in ("", "?", "未知", "unknown"):
+        try:
+            return True, as_float(v)
+        except (ValueError, TypeError):
+            return True, None
+    return True, None
+
+
+def _score_val(e):
+    done, s = _score_obj_score(e)
+    if not done:
+        return None
+    if s is None or not math.isfinite(s):
+        raise ApiError(400, "invalid_pair_login",
+                       "score must be a finite number (unknown score scores nothing)")
+    return s
+
+
+def pair_login_pair(e):
+    """Extract (u, v) from a pair-login entry (u, v independent of seats)."""
+    u = normalize_name(pick_key(e, ("u", "left", "left_model", "left_name", "model_a",
+                                    "a", "first", "胜方", "左模型", "左")) or "")
+    v = normalize_name(pick_key(e, ("v", "right", "right_model", "right_name", "model_b",
+                                    "b", "second", "负方", "右模型", "右")) or "")
+    if not u or not v:
+        pv = pick_key(e, PAIR_KEYS, None)
+        if isinstance(pv, (list, tuple)) and len(pv) >= 2:
+            u, v = normalize_name(pv[0]), normalize_name(pv[1])
+        elif isinstance(pv, str):
+            parts = [x for x in re.split(r"[,|\s]+|vs|VS", pv.strip()) if x]
+            if len(parts) >= 2:
+                u, v = normalize_name(parts[0]), normalize_name(parts[1])
+        elif isinstance(pv, dict):
+            u, v = (normalize_name(pick_key(pv, ("u", "left", "a", "first", "winner", "胜方", "左")))
+                    or u), (normalize_name(pick_key(pv, ("v", "right", "b", "second", "loser", "负方", "右")))
+                            or v)
+    if not u or not v:
+        raise ApiError(400, "invalid_pair_login", "pair login needs u and v model names")
+    if u == v:
+        raise ApiError(400, "invalid_pair_login", "u and v must be distinct models")
+    return u, v
+
+
+def pair_login_weight(e):
+    v = pick_key(e, ("weight", "w", "omega", "prior_weight", "weight_pair", "正有限权", "权重"), None)
+    if v is None:
+        return 1.0
+    try:
+        w = as_float(v)
+    except (ValueError, TypeError):
+        raise ApiError(400, "invalid_pair_weight", f"pair weight must be a number, got {v!r}")
+    if not math.isfinite(w) or w <= 0.0:
+        raise ApiError(400, "invalid_pair_weight",
+                       "pair weight must be a positive finite number (registered pair prior weight)")
+    return w
+
+
+def pair_login_batch_id(e, rid_raw=None):
+    rid = None
+    if isinstance(e, dict):
+        for k in ("batch", "batch_id", "round", "round_id", "round_no", "round_number",
+                  "round_index", "r", "轮", "轮号", "回合", "轮次", "批次"):
+            if k in e and e[k] is not None and str(e[k]).strip() != "":
+                rid = e[k]
+                break
+        if rid is None:
+            low = {str(k).lower(): v for k, v in e.items()}
+            for k in ("batch", "batch_id", "round", "round_id"):
+                if k in low and low[k] is not None and str(low[k]).strip() != "":
+                    rid = low[k]
+                    break
+    if rid is None:
+        rid = rid_raw
+    if rid is None or str(rid).strip() == "":
+        raise ApiError(400, "batch_required", "pair login requires a batch/round id")
+    s = str(rid)
+    if len(s) > 512:
+        raise ApiError(400, "batch_required", "batch id too long")
+    return s
+
+
+_PL_LIST_KEYS = ("pair_logins", "pair_regs", "pair_priors", "pair_registrations",
+                 "pair_estimates", "logged_pairs", "pairs_logged", "registration",
+                 "registrations", "pair_scores", "pair_results", "pairs", "records",
+                 "items", "entries", "list", "注册", "异名对", "异名对登记", "配对登记")
+
+
+def _pl_low(e):
+    return {str(k).lower(): v for k, v in e.items()}
+
+
+def _pl_has_pair_field(e):
+    if not isinstance(e, dict):
+        return False
+    low = _pl_low(e)
+    return (("u" in low and low["u"] is not None and "v" in low and low["v"] is not None)
+            or "pair" in low or "matchup" in low or "contestants" in low
+            or ("models" in low and not isinstance(low["models"], list)))
+
+
+class _PLParse:
+    def __init__(self, allow_missing_batch):
+        self.allow = allow_missing_batch
+        self.groups = OrderedDict()  # batch id (or None) -> [logins]
+
+    def add_row(self, node, ctx):
+        lg = _norm_pair_login(node)
+        b = ctx
+        if isinstance(node, dict):
+            low = _pl_low(node)
+            if any(k in low and low[k] is not None and str(low[k]).strip() != ""
+                   for k in ("batch", "batch_id", "round", "round_id", "round_no",
+                             "round_number", "轮", "轮号", "批次")):
+                b = pair_login_batch_id(node, None)
+        if b is None and not self.allow:
+            raise ApiError(400, "batch_required", "pair login requires a batch/round id")
+        self.groups.setdefault(b, []).append(lg)
+
+    def walk(self, node, ctx):
+        if isinstance(node, (list, tuple)):
+            if (len(node) >= 2 and len(node) <= 5
+                    and not isinstance(node[0], (dict, list, tuple))):
+                self.add_row(node, ctx)
+                return
+            for x in node:
+                self.walk(x, ctx)
+            return
+        if not isinstance(node, dict):
+            raise ApiError(400, "invalid_pair_login", f"bad pair login entry: {node!r}")
+        low = _pl_low(node)
+        if "batches" in low and isinstance(low["batches"], list):
+            for grp in low["batches"]:
+                self.walk(grp, ctx)
+            return
+        my_batch = ctx
+        if _pl_batch_present(node):
+            my_batch = pair_login_batch_id(node, None)
+        if _pl_has_pair_field(node):
+            self.add_row(node, my_batch)
+            return
+        list_keys = [k for k in ("pairs", "pair_logins", "pair_regs", "pair_priors",
+                                 "pair_registrations", "pair_scores", "pair_results",
+                                 "rows", "items", "entries", "list", "records",
+                                 "logged_pairs", "pairs_logged", "registration",
+                                 "registrations", "注册", "异名对", "异名对登记", "配对登记")
+                     if isinstance(low.get(k), list)]
+        if list_keys:
+            for k in list_keys:
+                for x in low[k]:
+                    self.walk(x, my_batch)
+            return
+        raise ApiError(400, "invalid_pair_login",
+                       "pair login object needs u/v, score and weight, or a list of rows")
+
+    def result(self):
+        out = [(b, rows) for b, rows in self.groups.items() if rows]
+        if not out:
+            raise ApiError(400, "invalid_pair_login", "no pair logins supplied")
+        return out
+
+
+def parse_pair_login_request(body, allow_missing_batch=False):
+    """Normalize accepted payload shapes to [(batch_id, [login, ...]), ...].
+
+    Accepted: a single row {"u","v","score","weight"}; a batch envelope
+    {"batch":b,"pairs":[row,...]}; {"batches":[...]}; a bare list of rows
+    (each row may carry its own batch); or any of those under a list alias.
+    Rows sharing a batch id within one request are merged into one batch.
+    """
+    if body is None:
+        raise ApiError(400, "invalid_pair_login", "pair login body required")
+    acc = _PLParse(allow_missing_batch)
+    acc.walk(body, None)
+    return acc.result()
+
+
+def _pl_parse_top(body, allow_missing_batch):
+    acc = _PLParse(allow_missing_batch)
+    acc.walk(body, None)
+    return acc.result()
+
+
+def _pl_batch_present(e):
+    if not isinstance(e, dict):
+        return False
+    low = _pl_low(e)
+    return any(k in low and low[k] is not None and str(low[k]).strip() != ""
+               for k in ("batch", "batch_id", "round", "round_id", "round_no",
+                         "round_number", "轮", "轮号", "批次"))
+
+
+def _norm_pair_login(it):
+    if isinstance(it, (list, tuple)):
+        if len(it) < 2:
+            raise ApiError(400, "invalid_pair_login", f"bad pair login entry: {it!r}")
+        d = {"u": it[0], "v": it[1]}
+        if len(it) > 2 and it[2] is not None:
+            d["score"] = it[2]
+        if len(it) > 3 and it[3] is not None:
+            d["weight"] = it[3]
+        it = d
+    if not isinstance(it, dict):
+        raise ApiError(400, "invalid_pair_login", "each pair login must be an object")
+    u, v = pair_login_pair(it)
+    s = _score_val(it)
+    w = pair_login_weight(it)
+    return {"u": u, "v": v, "score": s, "weight": w}
+
+
+def try_parse_pair_login(body):
+    """Return parsed groups, or None if body is not a pair-login payload."""
+    if not isinstance(body, dict):
+        return None
+    low = {str(k).lower(): v for k, v in body.items()}
+    marker = ("pair_logins", "pair_regs", "pair_priors", "pair_registrations",
+              "pair_scores", "pair_results", "pair_estimate", "registration",
+              "registrations", "注册", "异名对", "异名对登记", "配对登记")
+    if any(k in low for k in marker):
+        return parse_pair_login_request(body)
+    # batch-scoped envelope: {"batch":b,"pairs":[row,...]} (also "rows")
+    rows = None
+    for k in ("pairs", "rows", "items", "entries"):
+        if isinstance(low.get(k), list):
+            rows = low[k]
+            break
+    if rows and (("u" in low and "v" in low) or _pl_batch_present(body)):
+        if any(isinstance(r, dict) and ("u" in {str(a).lower() for a in r})
+               for r in rows):
+            return parse_pair_login_request(body)
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # store / domain
 # --------------------------------------------------------------------------- #
@@ -468,6 +747,11 @@ class Store:
             self.lam = DEFAULT_LAMBDA
             self.rounds = OrderedDict()    # rid(str) -> {"cells": {key: W}}
             self.global_cells = {}        # key -> W (incremental, rebuilt on withdrawal)
+            self.pair_batches = OrderedDict()  # bid -> (sorted keys array, data array)
+            self.pair_batch_tomb = {}          # withdrawn batch ids never revive
+            self.cal_obs = {}                  # (uid,vid) -> {ticket_id: (score_c, y)}
+            self.cal_round = {}                # round id -> refs into cal_obs
+            self.pair_seq = 0
             self.tickets = OrderedDict()  # tid -> ticket dict
             self.ticket_seq = 0
             self.game_units = 0.0
@@ -597,8 +881,10 @@ class Store:
                     g[k] = g.get(k, 0.0) + w
             self.global_cells = g
             self.game_units = sum(w for rd2 in self.rounds.values() for w in rd2["cells"].values())
+            purged = self._purge_round_calibration(rid)
             return {"ok": True, "withdrawn_round": rid, "removed_cells": removed_cells,
-                    "removed_game_units": removed_units, "remaining_rounds": len(self.rounds)}
+                    "removed_game_units": removed_units, "removed_calibration": purged,
+                    "remaining_rounds": len(self.rounds)}
 
     # -- estimation ---------------------------------------------------------- #
     def estimate(self):
@@ -699,7 +985,231 @@ class Store:
                            for rid, rd in self.rounds.items()},
                 "round_count": len(self.rounds),
                 "ticket_count": len(self.tickets),
+                "pair_batches": len(self.pair_batches),
+                "calibration_pairs": len(self.cal_obs),
             }
+
+    # -- pair-login calibration --------------------------------------------- #
+    def _canon(self, a, b):
+        return (a, b) if a <= b else (b, a)
+
+    def _pair_prior_parts(self, cu, co):
+        """Raw per-batch machine moments for a canonical pair.
+
+        Returns (W, D, rows) where each row is (ref, W_b, D_b) and
+        D_b = sum w*(score - ref) over that batch.  Absolute S is
+        sum(D_b) + sum(ref*W_b); relative to any reference r it is
+        sum(D_b) + sum((ref-r)*W_b), which keeps a common score offset
+        from being absorbed into a 1e9-scale subtraction.
+        """
+        k = cu << KEY_BITS | co
+        rows = []
+        for bid in sorted(self.pair_batches):
+            keys, data = self.pair_batches[bid]
+            i = bisect_left(keys, k)
+            if i < len(keys) and keys[i] == k:
+                rows.append((data[3 * i + 2], data[3 * i], data[3 * i + 1]))
+        W = math.fsum(r[1] for r in rows)
+        return W, rows
+
+    def _pair_prior_s_rel(self, rows, ref):
+        return math.fsum(d + (r - ref) * w for (r, w, d) in rows)
+
+    def pair_prior_mu(self, u, v, ref=0.0):
+        """Machine-rating weight (mu - ref) for ordered pair (u beats v).
+
+        Computed in the requested orientation so that flipping the pair negates
+        the machine score: for the flipped order the signed score is -s, whose
+        deviation from `ref` is -(s + ref) = (-s) - ref.  Returned relative to
+        `ref` so callers form zbar - mu without catastrophic cancellation.
+        """
+        cu, co = self._canon(u, v)
+        W, rows = self._pair_prior_parts(self.models[cu], self.models[co])
+        if W <= 0.0:
+            return 0.0
+        if cu == u:
+            return self._pair_prior_s_rel(rows, ref) / W
+        # flip: sum w*((-s) - ref) = -sum w*(s + ref)
+        return -math.fsum(d + (r + ref) * w for (r, w, d) in rows) / W
+
+    def register_pair_logins(self, batch_id, logins):
+        """Write signed scores for registered heterogeneous pairs (u, v).
+
+        Each row means: u beat v, score = score(u) - score(v), weight > 0.
+        Rows are oriented onto the canonical pair and summed per batch.  A
+        batch id may be written once (re-send -> 409, whole request remains
+        atomic); a batch withdrawn earlier is tombstoned and can never revive.
+        """
+        with self.lock:
+            bid = str(batch_id)
+            if bid in self.pair_batch_tomb:
+                raise ApiError(409, "pair_batch_withdrawn",
+                               f"pair batch {bid!r} was withdrawn; it cannot be re-imported")
+            if bid in self.pair_batches:
+                raise ApiError(409, "batch_already_logged",
+                               f"pair batch {bid!r} already exists; use a new batch id")
+            if len(self.pair_batches) >= PAIR_CAL_CAP:
+                raise ApiError(413, "pair_batch_capacity",
+                               "too many live pair-login batches")
+            # Group rows by canonical pair, keeping raw scores.  Moments are
+            # taken relative to a reference score so a common score offset
+            # cancels exactly (no 1e9-style absorption).
+            cells = {}
+            for lg in logins:
+                u, v, sc, w = lg["u"], lg["v"], lg["score"], lg["weight"]
+                if sc is None:
+                    continue
+                us, vs = self._canon(u, v)
+                signed = sc if us == u else -sc
+                mid = self.models.get(us), self.models.get(vs)
+                if mid[0] is None or mid[1] is None:
+                    mid = (self.mid(us), self.mid(vs))
+                acc = cells.get(mid)
+                if acc is None:
+                    acc = cells[mid] = []
+                acc.append((w, signed))
+            order = sorted(cells)
+            keys = array("Q", [a << KEY_BITS | b for (a, b) in order])
+            data = array("d")
+            for k in order:
+                rows = cells[k]
+                # deterministic reference (order-independent): largest |score|,
+                # tie broken by smaller signed value
+                ref = min(rows, key=lambda r: (-abs(r[1]), r[1]))[1] if rows else 0.0
+                ws = [r[0] for r in rows]
+                ds = [r[1] - ref for r in rows]
+                W = math.fsum(ws)
+                D = math.fsum(w * d for w, d in zip(ws, ds))
+                data.append(W)
+                data.append(D)
+                data.append(ref)
+            self.pair_batches[bid] = (keys, data)
+            return len(logins), len(keys), True
+
+    def withdraw_pair_batch(self, bid_raw):
+        with self.lock:
+            bid = str(bid_raw)
+            if bid not in self.pair_batches:
+                raise ApiError(404, "pair_batch_not_found",
+                               f"pair batch {bid!r} was not logged")
+            self.pair_batches.pop(bid)
+            self.pair_batch_tomb[bid] = 1
+            return {"ok": True, "withdrawn_pair_batch": bid,
+                    "remaining_pair_batches": len(self.pair_batches)}
+
+    # -- calibration regression --------------------------------------------- #
+    def pair_calibration(self, u, v, ordered=True):
+        """Calibrate u-vs-v win rate from paired blind results.
+
+        For each paired ticket on the unordered pair, the score difference is
+        oriented to the requested order, z.  With mu the machine score weight
+        for that order, D = mean(z) - mu.  OLS of y (u won) on z over the n
+        observations gives alpha; the calibrated win rate at constant
+        z = ZC is  ybar - alpha*(zbar - mu),  and sqrt(SSE/(n*(n-1))) its
+        standard error.
+        """
+        with self.lock:
+            if u not in self.models:
+                raise ApiError(404, "model_not_found", f"model {u!r} is not registered")
+            if v not in self.models:
+                raise ApiError(404, "model_not_found", f"model {v!r} is not registered")
+            if u == v:
+                raise ApiError(400, "same_model", "u and v must be distinct models")
+            cu, co = self._canon(u, v)
+            flip = (u != cu)
+            uid, vid = self.models[cu], self.models[co]
+            live = list(self.cal_obs.get((uid, vid), {}).values())
+            n = len(live)
+            if n < 2:
+                raise ApiError(409, "insufficient_pair_pool",
+                               f"pair ({u},{v}) has {n} paired result(s); at least 2 are required")
+            zs = [(-r[0] if flip else r[0]) for r in live]
+            ys = [(1.0 - r[1] if flip else r[1]) for r in live]
+            ybar = math.fsum(ys) / n
+            zbar = math.fsum(zs) / n
+            mu_rel = self.pair_prior_mu(u, v, ref=zbar)  # mu - zbar
+            mu_now = mu_rel + zbar
+            # Center then scale: exact under z shift/scale and safe to 1e±170.
+            cmax = max(abs(z - zbar) for z in zs)
+            if cmax > 0.0:
+                xs = [(z - zbar) / cmax for z in zs]
+            else:
+                xs = [0.0] * n
+            xbar = math.fsum(xs) / n
+            sxx = math.fsum((x - xbar) * (x - xbar) for x in xs)
+            sxy = math.fsum((x - xbar) * (y - ybar) for x, y in zip(xs, ys))
+            syy = math.fsum((y - ybar) * (y - ybar) for y in ys)
+            alpha_n = sxy / sxx if sxx > 0.0 else 0.0
+            alpha = alpha_n / cmax if cmax > 0.0 else 0.0
+            calibrated = ybar + alpha * mu_rel  # -alpha*(zbar - mu) = alpha*(mu-zbar)
+            if not math.isfinite(calibrated):
+                calibrated = ybar
+            if not math.isfinite(alpha):
+                alpha = 0.0
+            sse = syy - alpha_n * sxy
+            if sse < 0.0 and sse > -1e-9 * max(1.0, syy):
+                sse = 0.0
+            var = sse / (n * (n - 1))
+            se = math.sqrt(var) if var >= 0.0 and math.isfinite(var) else None
+            D = -mu_rel
+            w_tot, _rows = self._pair_prior_parts(uid, vid)
+            return {
+                "ok": True,
+                "u": u, "v": v, "pair": [u, v], "pair_canonical": [cu, co],
+                "requested_pair": [u, v],
+                "n": n, "n_units": n,
+                "z_eval": ZC, "z_constant": True, "zbar": zbar,
+                "mu": mu_now, "ybar": ybar,
+                "D": D, "Sxx": sxx, "Sxy": sxy, "Syy": syy, "SSE": sse,
+                "calibrated_win_rate": calibrated, "calibrated": calibrated,
+                "calibration_win_rate": calibrated, "win_rate": calibrated,
+                "p": calibrated, "p_hat": calibrated, "pi": calibrated,
+                "pi_hat": calibrated,
+                "alpha": alpha, "slope": alpha, "beta": calibrated,
+                "alpha_normalized": alpha_n,
+                "se": se, "std_error": se, "standard_error": se,
+                "se_alpha": se, "alpha_se": se, "calibration_se": se,
+                "var": var, "sse": sse,
+                "pair_prior_weight": w_tot,
+                "note": ZC_NOTE,
+            }
+
+    def _record_calibration(self, ticket, round_id):
+        """Commit a revealed ticket's pair to the calibration pool.
+
+        The ticket carries the locked blind score A - B (label A minus label
+        B), independent of which model sat left or right; it is oriented onto
+        the canonical model pair so the pool is independent of seat/label
+        randomization.
+        """
+        lm, rm = ticket["left_model"], ticket["right_model"]
+        cu, co = self._canon(lm, rm)
+        winner = ticket["reveal"]["winner_model"]
+        y = 1.0 if winner == cu else 0.0
+        s = ticket.get("score_diff")
+        if s is None:
+            s = 0.0
+        lm_a = ticket["label_map"].get("A")   # model wearing label A
+        # score_ref is z(A) - z(B); for the canonical source model cu this is
+        # +(z(cu) - z(co)) when cu wears A, else its negation.
+        score_a = s if lm_a == cu else -s
+        key = (self.models[cu], self.models[co])
+        tid = ticket["ticket_id"]
+        self.cal_obs.setdefault(key, {})[tid] = (score_a, y)
+        self.cal_round.setdefault(str(round_id), []).append((key, tid))
+        ticket["calibration_ref"] = [key[0], key[1], tid]
+        return y
+
+    def _purge_round_calibration(self, rid):
+        """Remove every ticket reveal recorded under a withdrawn round."""
+        refs = self.cal_round.pop(str(rid), [])
+        for key, tid in refs:
+            rec = self.cal_obs.get(key)
+            if rec is not None:
+                rec.pop(tid, None)
+                if not rec:
+                    del self.cal_obs[key]
+        return len(refs)
 
     # -- blind tickets ------------------------------------------------------- #
     def choose_pair(self, forced=None):
@@ -726,9 +1236,10 @@ class Store:
             raise ApiError(400, "pair_not_found", f"pair {[u, v]} unavailable")
         return est["pairs"][0], est
 
-    def dispatch(self, seed=None, forced_pair=None):
+    def dispatch(self, seed=None, forced_pair=None, score_diff=None):
         with self.lock:
             q, est = self.choose_pair(forced_pair)
+            sd = _parse_score_diff(score_diff)
             u, v = q["pair"]
             si = seed_to_int(seed)
             bit, lbit, _ = seat_bits(si, u, v, self.salt)
@@ -776,6 +1287,7 @@ class Store:
                 "reveal": None,
                 "void_reason": None,
                 "created_seq": seq,
+                "score_diff": sd,
                 "created_at": time.time(),
             }
             self.tickets[tid] = ticket
@@ -821,7 +1333,7 @@ class Store:
         raise ApiError(400, "invalid_winner",
                        f"winner {winner!r} is not one of {[ll, rl, lm, rm, 'left', 'right']}")
 
-    def reveal(self, tid, winner, round_raw):
+    def reveal(self, tid, winner, round_raw, score=None):
         if round_raw is None or str(round_raw).strip() == "":
             raise ApiError(400, "round_required", "reveal requires the round number")
         rid = str(round_raw)
@@ -834,6 +1346,9 @@ class Store:
                 raise ApiError(409, "ticket_voided",
                                f"ticket {ticket['ticket_id']} was voided; state preserved")
             label, win_model, y = self._resolve_winner(ticket, winner)
+            parsed_score = _parse_score_diff(score)
+            # keep the score locked at dispatch unless the reveal restates it
+            score_diff = parsed_score if parsed_score is not None else ticket.get("score_diff")
             lname, rname = ticket["left_model"], ticket["right_model"]
             if y == 0:
                 # winner is the right-seat model: record oriented seats as stored
@@ -848,6 +1363,7 @@ class Store:
             self.global_cells[k] = self.global_cells.get(k, 0.0) + 1.0
             self.game_units += 1.0
             ticket["status"] = "revealed"
+            ticket["score_diff"] = score_diff
             ticket["reveal"] = {
                 "winner_input": winner if isinstance(winner, (str, int, float)) else str(winner),
                 "winner_label": label,
@@ -859,6 +1375,8 @@ class Store:
                 "recorded_left": lname,
                 "recorded_right": rname,
             }
+            ticket["reveal"]["score_diff"] = score_diff
+            self._record_calibration(ticket, rid)
             return ticket, {"round": rid, "left": lname, "right": rname,
                             "y": y, "w": 1.0, "cell": [lname, rname, y]}
 
@@ -896,6 +1414,9 @@ INDEX_HTML = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <li>POST /api/blind/orders  (optional {"seed": 123})</li>
 <li>POST /api/blind/orders/T000001/reveal {"winner":"A","round":"r3"}</li>
 <li>POST /api/blind/orders/T000001/void</li>
+<li>POST /api/pair-logins {"batch":"m1","pairs":[{"u":"a","v":"b","score":2,"weight":1}]}</li>
+<li>DELETE /api/pair-logins/m1</li>
+<li>GET  /api/calibration?u=a&amp;v=b</li>
 <li>POST /api/reset</li>
 </ul></body></html>"""
 
@@ -1164,6 +1685,85 @@ class Handler(BaseHTTPRequestHandler):
                                 "lambda": est["lambda"]})
             return
 
+        # pair-login calibration --------------------------------------------- #
+        if p in ("/api/calibration", "/api/calibrate", "/calibration", "/calibrate",
+                 "/api/calib", "/calib", "/api/pair-calibration", "/pair-calibration",
+                 "/api/machine-calibration", "/api/fair-calibration",
+                 "/api/eval/calibration", "/api/calibration/win-rate"):
+            u = pick_key(b, ("u", "left", "left_model", "left_name", "a", "model_a",
+                             "first", "胜方", "左模型"), None)
+            v = pick_key(b, ("v", "right", "right_model", "right_name", "b", "model_b",
+                             "second", "负方", "右模型"), None)
+            if u is None:
+                u = qget("u") or qget("left") or qget("left_model")
+            if v is None:
+                v = qget("v") or qget("right") or qget("right_model")
+            pv = pick_key(b, PAIR_KEYS, None) if isinstance(b, dict) else None
+            if (u is None or v is None) and isinstance(pv, (list, tuple)) and len(pv) >= 2:
+                u, v = pv[0], pv[1]
+            if (u is None or v is None) and isinstance(pv, str):
+                parts = [x for x in re.split(r"[,|\s]+", pv) if x]
+                if len(parts) >= 2:
+                    u, v = parts[0], parts[1]
+            if (u is None or v is None) and qget("pair"):
+                parts = [x for x in re.split(r"[,|\s]+", qget("pair")) if x]
+                if len(parts) >= 2:
+                    u, v = parts[0], parts[1]
+            u, v = normalize_name(u), normalize_name(v)
+            if not u or not v:
+                raise ApiError(400, "pair_required", "calibration needs u and v model names")
+            res = STORE.pair_calibration(u, v)
+            self.send_json(res)
+            return
+
+        if p in ("/api/pair-logins", "/api/pair-login", "/pair-logins", "/pair-login",
+                 "/api/pair-register", "/pair-register", "/api/pairs/register",
+                 "/api/pairs/login", "/api/pair-priors", "/api/pair-prior"):
+            if method == "GET":
+                with STORE.lock:
+                    rows = []
+                    for bid, (keys, data) in STORE.pair_batches.items():
+                        rows.append({"batch": bid, "pairs": len(keys),
+                                     "weight": math.fsum(data[0::3]) if len(data) else 0.0})
+                self.send_json({"ok": True, "pair_batches": rows, "batch_count": len(rows)})
+                return
+            if method in ("POST", "PUT", "PATCH"):
+                default_bid = pair_login_batch_id(b, round_from())
+                out = []
+                groups = parse_pair_login_request(b, allow_missing_batch=True)
+                for gb, rows in groups:
+                    if gb is None:
+                        gb = default_bid
+                    n, np_, committed = STORE.register_pair_logins(gb, rows)
+                    out.append({"batch": gb, "logged": n, "pairs": np_,
+                                "committed": committed})
+                first = out[0] if len(out) == 1 else None
+                res = {"ok": True, "batches": out, "pair_batch_count": len(STORE.pair_batches)}
+                if first:
+                    res.update(first)
+                self.send_json(res)
+                return
+            if method == "DELETE":
+                bid = pair_login_batch_id(b, round_from())
+                self.send_json(STORE.withdraw_pair_batch(bid))
+                return
+
+        m = re.fullmatch(r"(?:/api)?/(?:pair-logins|pair-login|pair-batches|pair-batch)/"
+                         r"([^/]+)", p)
+        if m and method == "DELETE":
+            self.send_json(STORE.withdraw_pair_batch(m.group(1)))
+            return
+        if p in ("/api/pair-logins/withdraw", "/pair-logins/withdraw",
+                 "/api/pair-batches/withdraw", "/api/pair-login/withdraw"):
+            if method in ("POST", "DELETE", "PUT"):
+                bid = pick_key(b, ("batch", "batch_id", "round", "round_id", "id"), None)
+                if bid is None:
+                    bid = qget("batch") or qget("batch_id") or qget("round")
+                if bid is None:
+                    raise ApiError(400, "batch_required", "batch id is required")
+                self.send_json(STORE.withdraw_pair_batch(bid))
+                return
+
         # blind seat-only helper --------------------------------------------- #
         if p in ("/api/blind/seat", "/api/seat", "/seat", "/api/blind/assign",
                  "/api/assign", "/api/seat-assign"):
@@ -1192,7 +1792,9 @@ class Handler(BaseHTTPRequestHandler):
             if method in ("POST", "PUT"):
                 seed = pick_key(b, ("seed", "seed_value"), None)
                 forced = pick_key(b, ("pair", "models", "contestants", "selected_pair"), None)
-                t = STORE.dispatch(seed=seed, forced_pair=forced)
+                sd = pick_key(b, ("score_diff", "machine_score_diff", "z", "score",
+                                  "score_difference", "delta_score"), None)
+                t = STORE.dispatch(seed=seed, forced_pair=forced, score_diff=sd)
                 self.send_json(t, 200)
                 return
 
@@ -1270,6 +1872,20 @@ class Handler(BaseHTTPRequestHandler):
                     for rid, rd in STORE.rounds.items()}
 
     def _handle_import_body(self, b, qget, round_from, raw=None):
+        # pair-login calibration envelope (same import endpoint, compatible body)
+        pl = try_parse_pair_login(b)
+        if pl is not None:
+            default_bid = pair_login_batch_id(b, round_from())
+            out = []
+            for gb, rows in pl:
+                gb = gb if gb is not None else default_bid
+                n, np_, committed = STORE.register_pair_logins(gb, rows)
+                out.append({"batch": gb, "logged": n, "pairs": np_, "committed": committed})
+            res = {"ok": True, "pair_logins": out, "pair_batch_count": len(STORE.pair_batches)}
+            if len(out) == 1:
+                res.update(out[0])
+            self.send_json(res, 200)
+            return
         # multi-round envelope
         batches = pick_key(b, BATCH_KEYS, None)
         if isinstance(batches, list) and batches and all(isinstance(x, dict) for x in batches):
@@ -1335,7 +1951,13 @@ class Handler(BaseHTTPRequestHandler):
             winner = qget("winner") or qget("choice")
         if round_raw is None:
             round_raw = qget("round") or qget("round_id")
-        t, record = STORE.reveal(tid, winner, round_raw)
+        score = None
+        if isinstance(b, dict):
+            score = pick_key(b, ("score_diff", "machine_score_diff", "z", "score",
+                                 "score_difference", "delta_score"), None)
+        if score is None:
+            score = qget("score_diff") or qget("score")
+        t, record = STORE.reveal(tid, winner, round_raw, score=score)
         est = STORE.estimate()
         pair_stat = None
         for q in est["pairs"]:
@@ -1360,6 +1982,8 @@ ENDPOINT_LIST = [
     "POST /api/blind/orders/{id}/reveal {winner,round}",
     "POST /api/blind/orders/{id}/void",
     "POST /api/blind/seat {seed,pair?}", "POST /api/reset",
+    "POST /api/pair-logins {batch,pairs[]}", "DELETE /api/pair-logins/{batch}",
+    "GET /api/calibration?u=a&v=b",
 ]
 
 
